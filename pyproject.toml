@@ -1,0 +1,18 @@
+[project]
+name = "meta-agentes-from-scratch"
+version = "0.2.0"
+description = "A meta agent that designs LLM agents, tests them and learns from the results"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "aisuite[ollama]>=0.1.11",
+    "docstring-parser>=0.16",
+    "pydantic>=2",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.4.1"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

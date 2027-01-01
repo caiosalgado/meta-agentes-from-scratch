@@ -2,10 +2,15 @@
 import json
 import aisuite as ai
 from typing import Dict, List, Any, Optional, Tuple
-import subprocess
-import tempfile
-import os
 import re
+
+from code_runner import run_tests
+
+
+def public_problem(problem_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Cópia do problema sem o último teste, que fica escondido dos agentes."""
+    return {**problem_data, "tests": problem_data["tests"][:-1]}
+
 
 class LLM_Agent:
     def __init__(
@@ -167,148 +172,53 @@ class LLM_Agent:
         Returns:
             Dict[str, Any]: Dicionário com a resposta parseada ou erro
         """
+        # Modelos com raciocínio podem devolver o bloco <think> junto
+        response = (response or "").split("</think>")[-1]
+        start_idx, end_idx = response.find('{'), response.rfind('}')
+        if start_idx == -1 or end_idx == -1:
+            return {"erro": "JSON não encontrado na resposta"}
         try:
-            # Tentar fazer parse direto
-            return json.loads(response)
-        except json.JSONDecodeError:
-            try:
-                # Tentar extrair JSON se estiver em markdown ou com texto extra
-                start_idx = response.find('{')
-                end_idx = response.rfind('}')
-                if start_idx != -1 and end_idx != -1:
-                    json_str = response[start_idx:end_idx + 1]
-                    return json.loads(json_str)
-                else:
-                    return {"erro": "JSON não encontrado na resposta"}
-            except json.JSONDecodeError as e:
-                return {"erro": f"Erro ao fazer parse do JSON: {str(e)}"}
-            except Exception as e:
-                return {"erro": f"Erro inesperado ao processar resposta: {str(e)}"}
+            # strict=False aceita quebras de linha reais dentro das strings, comuns em código
+            parsed = json.loads(response[start_idx:end_idx + 1], strict=False)
+        except json.JSONDecodeError as e:
+            return {"erro": f"Erro ao fazer parse do JSON: {str(e)}"}
+        return parsed if isinstance(parsed, dict) else {"erro": "A resposta não é um objeto JSON"}
     
-    def _extract_function_name(self, code: str) -> str:
+    def test_code_accuracy(self, code: str, test_cases: List[Dict[str, Any]], function_name: str) -> Tuple[float, List[Dict[str, Any]]]:
         """
-        Extrai o nome da função do código de forma robusta.
-        
-        Args:
-            code: Código Python
-            
-        Returns:
-            str: Nome da função ou string vazia se não encontrar
-        """
-        # Buscar por definição de função
-        match = re.search(r'def\s+(\w+)\s*\(', code)
-        if match:
-            return match.group(1)
-        return ""
-    
-    def test_code_accuracy(self, code: str, test_cases: List[Dict[str, Any]]) -> Tuple[float, List[Dict[str, Any]]]:
-        """
-        Testa a acurácia do código gerado contra casos de teste (versão simplificada).
+        Testa o código gerado contra casos de teste, em um processo separado.
         
         Args:
             code: Código Python para testar
-            test_cases: Lista de casos de teste no formato {"input": [args...], "expected": result}
+            test_cases: Lista no formato {"input": [args...], "expected": result}
+            function_name: Função que o problema pede (o "id" do problema)
             
         Returns:
             Tuple[float, List[Dict[str, Any]]]: (porcentagem_acurácia, resultados_detalhados)
         """
-        results = []
-        correct_count = 0
+        if not isinstance(code, str) or not code.strip():
+            return 0.0, [{"correct": False, "error": "O campo 'code' não contém código"}]
         
-        # Extrair nome da função
-        function_name = self._extract_function_name(code)
-        if not function_name:
-            return 0.0, [{"error": "Não foi possível extrair nome da função"}]
+        # Remover cercas de markdown
+        fence = re.search(r'```(?:python)?\s*\n(.*?)```', code, re.DOTALL)
+        if fence:
+            code = fence.group(1)
         
-        for i, test_case in enumerate(test_cases):
-            try:
-                # Criar arquivo temporário com o código
-                with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
-                    # Preparar código de teste - formato muito simples agora
-                    test_code = f"""
-{code}
-
-# Caso de teste
-input_args = {test_case['input']}
-result = {function_name}(*input_args)
-print(repr(result))
-"""
-                    f.write(test_code)
-                    temp_file = f.name
-                
-                # Executar código
-                result = subprocess.run(
-                    ['python', temp_file],
-                    capture_output=True,
-                    text=True,
-                    timeout=10
-                )
-                
-                if result.returncode == 0:
-                    actual_output = result.stdout.strip()
-                    try:
-                        actual_value = eval(actual_output)
-                        expected_value = test_case['expected']
-                        is_correct = actual_value == expected_value
-                        
-                        if is_correct:
-                            correct_count += 1
-                        
-                        results.append({
-                            'test_case': i + 1,
-                            'input': test_case['input'],
-                            'expected': expected_value,
-                            'actual': actual_value,
-                            'correct': is_correct,
-                            'error': None
-                        })
-                    except Exception as e:
-                        results.append({
-                            'test_case': i + 1,
-                            'input': test_case['input'],
-                            'expected': test_case['expected'],
-                            'actual': actual_output,
-                            'correct': False,
-                            'error': f"Erro ao avaliar resultado: {str(e)}"
-                        })
-                else:
-                    results.append({
-                        'test_case': i + 1,
-                        'input': test_case['input'],
-                        'expected': test_case['expected'],
-                        'actual': None,
-                        'correct': False,
-                        'error': result.stderr.strip()
-                    })
-                
-                # Limpar arquivo temporário
-                os.unlink(temp_file)
-                
-            except subprocess.TimeoutExpired:
-                results.append({
-                    'test_case': i + 1,
-                    'input': test_case['input'],
-                    'expected': test_case['expected'],
-                    'actual': None,
-                    'correct': False,
-                    'error': "Timeout - código demorou mais de 10 segundos"
-                })
-                if 'temp_file' in locals():
-                    os.unlink(temp_file)
-            except Exception as e:
-                results.append({
-                    'test_case': i + 1,
-                    'input': test_case['input'],
-                    'expected': test_case['expected'],
-                    'actual': None,
-                    'correct': False,
-                    'error': f"Erro inesperado: {str(e)}"
-                })
-        
-        accuracy = (correct_count / len(test_cases)) * 100 if test_cases else 0
+        results = [
+            {
+                'test_case': outcome['test_index'] + 1,
+                'input': outcome['input'],
+                'expected': outcome['expected'],
+                'actual': outcome['actual'],
+                'correct': outcome['passed'],
+                'error': outcome.get('error_message')
+            }
+            for outcome in run_tests(code, function_name, test_cases, timeout_seconds=10)
+        ]
+        accuracy = sum(r['correct'] for r in results) / len(results) * 100 if results else 0.0
         return accuracy, results
     
-    def evaluate_response(self, response: Dict[str, Any], test_cases: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    def evaluate_response(self, response: Dict[str, Any], test_cases: Optional[List[Dict[str, Any]]] = None, function_name: str = "") -> Dict[str, Any]:
         """
         Avalia a resposta do agente comparando valores esperados vs atuais.
         
@@ -356,7 +266,8 @@ print(repr(result))
                 try:
                     accuracy, test_results = self.test_code_accuracy(
                         parsed_response['code'], 
-                        test_cases
+                        test_cases,
+                        function_name
                     )
                     evaluation['code_accuracy'] = accuracy
                     evaluation['test_results'] = test_results
@@ -376,7 +287,7 @@ print(repr(result))
         Returns:
             str: String formatada da tarefa
         """
-        return json.dumps(problem_data, indent=2, ensure_ascii=False)
+        return json.dumps(public_problem(problem_data), indent=2, ensure_ascii=False)
     
     def run_leetcode_test(self, problem_data: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -394,7 +305,7 @@ print(repr(result))
         
         # Avaliar resposta com casos de teste
         test_cases = problem_data.get('tests', [])
-        evaluation = self.evaluate_response(response, test_cases)
+        evaluation = self.evaluate_response(response, test_cases, problem_data['id'])
         
         return {
             'problem_id': problem_data.get('id'),

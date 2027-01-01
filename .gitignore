@@ -90,3 +90,6 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp 
+
+# Histórico novo da busca
+agent_history_v2.json

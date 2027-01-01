@@ -8,13 +8,60 @@ import json
 import time
 import random
 import fcntl
-import tempfile
+import re
 import shutil
+import typing
+import urllib.request
 from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
 from pathlib import Path
 import aisuite as ai
+from llm_agent import LLM_Agent, public_problem
+
+# Problemas que a busca nunca usa: servem só para medir o melhor agente no final
+HELD_OUT_PROBLEMS = ("romanToInt", "maxArea", "findMedianSortedArrays")
+
+EXAMPLE_CODE = '''from typing import Any, Dict
 from llm_agent import LLM_Agent
+
+def solve_problem(problem_data: Dict[str, Any]) -> Dict[str, Any]:
+    analyzer = LLM_Agent(
+        role="Edge Case Extractor",
+        instruction="Liste até 5 edge cases críticos.",
+        arquitetura_resposta={"edge_cases": "list"},
+        temperatura=0.5,
+        model="%(model)s"
+    )
+    analysis = analyzer.generate_response(problem_data)
+
+    coder = LLM_Agent(
+        role="Code Generator",
+        instruction="Escreva a função pedida em Python, tratando os edge cases listados.",
+        arquitetura_resposta={"code": "string"},
+        temperatura=0.2,
+        arquitetura_respostas_anteriores=[analysis],
+        model="%(model)s"
+    )
+    result = coder.generate_response(problem_data)
+    return {"code": result["code"]}
+'''
+
+
+def installed_ollama_models() -> List[str]:
+    """Modelos locais instalados no Ollama, sem os de embedding, OCR e nuvem."""
+    try:
+        with urllib.request.urlopen("http://localhost:11434/api/tags", timeout=5) as response:
+            names = [model["name"] for model in json.load(response)["models"]]
+    except OSError:
+        return []
+    return [f"ollama:{name}" for name in names if not re.search(r"embed|ocr|cloud", name)]
+
+
+def load_problems(held_out: bool = False, path: str = "leetcode_problems.json") -> List[Dict[str, Any]]:
+    """Problemas da busca ou, com held_out=True, os reservados para a medição final."""
+    with open(path, encoding="utf-8") as f:
+        problems = json.load(f)["problems"]
+    return [p for p in problems if (p["id"] in HELD_OUT_PROBLEMS) == held_out]
 
 
 class LLM_Meta_Agent:
@@ -27,16 +74,10 @@ class LLM_Meta_Agent:
     
     # CONFIGURAÇÕES CENTRALIZADAS
     DEFAULT_TEST_RUNS = 3  # Número padrão de execuções para teste de agentes
+    REFLECTIONS = 2  # Revisões do desenho antes do teste (ADAS, seção 3)
+    MAX_REPAIRS = 5  # Tentativas de corrigir um agente que dá erro (ADAS, seção 3)
     
     # SYSTEM PROMPT ÚNICO - SOURCE OF TRUTH
-#     SYSTEM_PROMPT = """Você é um especialista em engenharia de agentes de IA.
-
-# RESPONDA EXCLUSIVAMENTE EM JSON com esta estrutura:
-# {
-#   "name": "Nome descritivo do pipeline",
-#   "pensamento": "Por que esta arquitetura vai funcionar melhor...", 
-#   "code": "Código Python executável que cria e orquestra os agentes"
-# }"""
     SYSTEM_PROMPT = """Você é um especialista em engenharia de agentes de IA.
 
 ----------------------------------------------------------------
@@ -148,18 +189,15 @@ instruction = f'''Forneça análise:
 
 	5.	EXEMPLO COMPLETO DE SAÍDA
 
-{
-  "name": "Edge Case Aware Generator",
-  "pensamento": "Pipeline em duas etapas: extrai edge cases e depois gera código robusto, garantindo contexto via chaining.",
-  "code": "from typing import List, Dict, Any\\nfrom llm_agent import LLM_Agent\\n\\ndef solve_problem(problem_data: Dict[str,Any]) -> Dict[str,Any]:\\n    analyzer = LLM_Agent(\\n        role=\\\"Edge Case Extractor\\\",\\n        instruction=(\\\"Liste até 5 edge cases críticos.\\\"),\\n        arquitetura_resposta={\\\"edge_cases\\\":\\\"list\\\"},\\n        temperatura=0.5,\\n        model=\\\"ollama:gemma3:4b\\\"\\n    )\\n    analysis = analyzer.generate_response(problem_data)\\n\\n    coder = LLM_Agent(\\n        role=\\\"Code Generator\\\",\\n        instruction=(\\\"Escreva código Python tratando estes edge cases: \\\" + \", \".join(analysis[\\\"edge_cases\\\"])),\\n        arquitetura_resposta={\\\"code\\\":\\\"string\\\"},\\n        temperatura=0.2,\\n        arquitetura_respostas_anteriores=[analysis],\\n        model=\\\"ollama:qwen3:32b\\\"\\n    )\\n    result = coder.generate_response(problem_data)\\n    return {\\\"code\\\": result[\\\"code\\\"]}\\n"
-}
+@@EXEMPLO@@
 
 """
 
     def __init__(self, 
                  model: str = "ollama:qwen3:32b",
-                 history_file: str = "agent_history.json",
-                 temperatura: float = 0.3):
+                 history_file: str = "agent_history_v2.json",
+                 temperatura: float = 0.3,
+                 agent_models: Optional[List[str]] = None):
         """
         Inicializa o Meta-Agente que cria outros agentes.
         
@@ -167,6 +205,7 @@ instruction = f'''Forneça análise:
             model: Modelo LLM para o meta-agente
             history_file: Arquivo para persistir histórico de agentes
             temperatura: Temperatura para geração de novos agentes
+            agent_models: Modelos que os agentes criados podem usar (padrão: os instalados no Ollama)
         """
         self.model = model
         self.temperatura = temperatura
@@ -174,22 +213,7 @@ instruction = f'''Forneça análise:
         self.agent_history = self._load_history()
         
         # Modelos disponíveis para criação de agentes
-        self.available_models = [
-            "ollama:phi4:latest", 
-            "ollama:gemma3:4b", 
-            "ollama:gemma3:12b", 
-            "ollama:gemma3:27b", 
-            "ollama:gemma3:1b",
-            "ollama:qwen3:1.7b",
-            "ollama:qwen3:4b", 
-            "ollama:qwen3:14b", 
-            "ollama:qwen3:30b", 
-            "ollama:qwen3:32b",
-            "ollama:devstral",
-            "ollama:deepseek-r1:1.5b",
-            "ollama:deepseek-r1:8b",
-            "ollama:deepseek-r1:14b"
-        ]
+        self.available_models = agent_models or installed_ollama_models() or [model]
         
         # Cliente AI para o meta-agente
         self.client = ai.Client()
@@ -398,6 +422,11 @@ instruction = f'''Forneça análise:
         else:
             return "Erro não classificado"
     
+    @staticmethod
+    def _detailed_results(agent: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Resultados por execução (o histórico antigo usava outra chave)."""
+        return agent.get("testing_stats", {}).get("detailed_results") or agent.get("detailed_results", [])
+    
     def _extract_detailed_errors(self, agent: Dict[str, Any]) -> str:
         """
         Extrai erros detalhados de um agente para incluir no prompt do meta-agente.
@@ -409,7 +438,7 @@ instruction = f'''Forneça análise:
             String formatada com erros detalhados
         """
         error_details = ""
-        detailed_results = agent.get("detailed_results", [])
+        detailed_results = self._detailed_results(agent)
         
         if not detailed_results:
             return error_details
@@ -459,7 +488,7 @@ instruction = f'''Forneça análise:
         
         return error_details
 
-    def get_non_functional_examples(self, max_n: int = 5) -> str:
+    def get_non_functional_examples(self, max_n: int = 3) -> str:
         """
         Retorna exemplos de agentes não funcionais para evitar padrões problemáticos.
         Inclui erros detalhados para melhor aprendizado do meta-agente.
@@ -471,7 +500,7 @@ instruction = f'''Forneça análise:
         non_functional_agents = []
         for agent in self.agent_history:
             accuracy = agent.get("performance", {}).get("accuracy", 0)
-            detailed_results = agent.get("detailed_results", [])
+            detailed_results = self._detailed_results(agent)
             has_execution_error = (detailed_results and len(detailed_results) > 0 and 
                                  "raw_error_details" in detailed_results[0])
             
@@ -482,7 +511,7 @@ instruction = f'''Forneça análise:
             return "Nenhum exemplo de baixa performance encontrado."
         
         # Pegar até max_n exemplos
-        selected_agents = non_functional_agents[:max_n]
+        selected_agents = non_functional_agents[-max_n:]  # os mais recentes
         
         # Formatar exemplos com erros detalhados
         examples = []
@@ -494,7 +523,7 @@ instruction = f'''Forneça análise:
             
             # Verificar se há erro bruto disponível (código original)
             raw_error_details = ""
-            detailed_results = agent.get("detailed_results", [])
+            detailed_results = self._detailed_results(agent)
             if detailed_results and len(detailed_results) > 0 and "raw_error_details" in detailed_results[0]:
                 error_info = detailed_results[0]["raw_error_details"]
                 raw_error_details = f"""
@@ -606,48 +635,83 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
         """
         prompt = self._build_meta_prompt(task_explicacao)
         
+        example = json.dumps({
+            "name": "Edge Case Aware Generator",
+            "pensamento": "Pipeline em duas etapas: extrai edge cases e depois gera código robusto.",
+            "code": EXAMPLE_CODE % {"model": self.available_models[0]}
+        }, indent=2, ensure_ascii=False)
         messages = [
-            {"role": "system", "content": self.SYSTEM_PROMPT},
+            {"role": "system", "content": self.SYSTEM_PROMPT.replace("@@EXEMPLO@@", example)},
             {"role": "user", "content": prompt}
         ]
+        spec = self._ask(messages)
         
+        # ADAS: o meta-agente revisa a própria ideia antes do teste
+        reviews = [
+            "Revise sua proposta. Ela é mesmo diferente dos agentes do histórico? Se não for, proponha algo novo. "
+            "Procure também erros no código.",
+            "Revise mais uma vez. Confira os nomes dos parâmetros de LLM_Agent, os modelos disponíveis e se "
+            "solve_problem sempre devolve {\"code\": ...}."
+        ]
+        for review in reviews[:self.REFLECTIONS]:
+            spec = self._revise(messages, spec, review)
+        return spec
+    
+    def _ask(self, messages: List[Dict[str, str]]) -> Dict[str, Any]:
+        """Pede uma proposta ao meta-agente. Em caso de problema, devolve {"erro": ...}."""
         try:
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
                 temperature=self.temperatura
             )
-            
-            raw_response = response.choices[0].message.content
-            
-            # Parse JSON da resposta
-            try:
-                # Tentar parse direto
-                result = json.loads(raw_response)
-            except json.JSONDecodeError:
-                # Extrair JSON se estiver em markdown
-                start_idx = raw_response.find('{')
-                end_idx = raw_response.rfind('}')
-                if start_idx != -1 and end_idx != -1:
-                    json_str = raw_response[start_idx:end_idx + 1]
-                    result = json.loads(json_str)
-                else:
-                    return {
-                        "name": "Erro de Parse",
-                        "pensamento": "Erro ao fazer parse da resposta JSON",
-                        "code": f"# Erro: resposta não é JSON válido\n# {raw_response}"
-                    }
-            
-            return result
-            
         except Exception as e:
-            return {
-                "name": "Erro de Geração",
-                "pensamento": f"Erro ao gerar agente: {str(e)}",
-                "code": f"# Erro na geração: {str(e)}"
-            }
+            return {"erro": f"Falha ao chamar o modelo: {e}"}
+        
+        raw_response = (response.choices[0].message.content or "").split("</think>")[-1]
+        start_idx, end_idx = raw_response.find('{'), raw_response.rfind('}')
+        try:
+            spec = json.loads(raw_response[start_idx:end_idx + 1], strict=False)
+        except json.JSONDecodeError as e:
+            return {"erro": f"A resposta não é JSON válido: {e}"}
+        
+        missing = [key for key in self.arquitetura_resposta if not isinstance(spec.get(key), str)]
+        if missing:
+            return {"erro": f"Campos ausentes na resposta: {missing}"}
+        return spec
     
-    def test_agent_pipeline(self, agent_code: str, agent_name: str, runs: int = None) -> Dict[str, Any]:
+    def _revise(self, messages: List[Dict[str, str]], spec: Dict[str, Any], request: str) -> Dict[str, Any]:
+        """Pede uma nova versão. Mantém a anterior se a resposta vier quebrada."""
+        if "erro" in spec:
+            request = f"Sua última resposta falhou: {spec['erro']}"
+        revised = self._ask(messages + [
+            {"role": "assistant", "content": json.dumps(spec, ensure_ascii=False)},
+            {"role": "user", "content": request + "\nResponda só com o objeto JSON completo: name, pensamento e code."}
+        ])
+        return spec if "erro" in revised and "erro" not in spec else revised
+    
+    @staticmethod
+    def _load_agent(agent_code: str) -> typing.Callable[[Dict[str, Any]], Dict[str, Any]]:
+        """Executa o código do agente e devolve sua função solve_problem."""
+        namespace = {name: getattr(typing, name) for name in ("Any", "Dict", "List", "Optional", "Tuple")}
+        namespace.update(LLM_Agent=LLM_Agent, __name__="generated_agent")
+        exec(agent_code, namespace)  # um só namespace: imports e funções auxiliares ficam visíveis
+        if not callable(namespace.get("solve_problem")):
+            raise NameError("Função solve_problem não encontrada")
+        return namespace["solve_problem"]
+    
+    def find_agent_error(self, agent_code: str) -> Optional[str]:
+        """Roda o agente em um problema e devolve o erro, ou None se ele funciona."""
+        try:
+            result = self._load_agent(agent_code)(public_problem(load_problems()[0]))
+        except Exception as e:
+            return f"{type(e).__name__}: {e}"
+        if not isinstance(result, dict) or not isinstance(result.get("code"), str):
+            return f"solve_problem deve devolver {{'code': str}}, mas devolveu: {str(result)[:300]}"
+        return None
+    
+    def test_agent_pipeline(self, agent_code: str, agent_name: str, runs: int = None,
+                            held_out: bool = False) -> Dict[str, Any]:
         """
         FUNÇÃO ÚNICA para testar pipelines de agentes com logs detalhados.
         
@@ -655,6 +719,7 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
             agent_code: Código Python do pipeline
             agent_name: Nome do agente/pipeline
             runs: Número de execuções para teste (usa DEFAULT_TEST_RUNS se None)
+            held_out: Usa os problemas reservados em vez dos problemas da busca
             
         Returns:
             Dict com resultados consolidados e estatísticas
@@ -677,8 +742,7 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
         # Carregar problemas LeetCode
         log_step("Carregando problemas LeetCode...")
         try:
-            with open("leetcode_problems.json", encoding="utf-8") as f:
-                problems = json.load(f)["problems"]
+            problems = load_problems(held_out)
             log_step(f"✅ {len(problems)} problemas carregados")
         except Exception as e:
             log_step(f"❌ Erro ao carregar problemas: {e}")
@@ -692,19 +756,7 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
         # Executar código do agente
         log_step("Executando código do agente...")
         try:
-            local_vars = {}
-            exec(agent_code, globals(), local_vars)
-            
-            if 'solve_problem' not in local_vars:
-                log_step("❌ Função solve_problem não encontrada no código")
-                return {
-                    "name": agent_name,
-                    "accuracy": 0.0,
-                    "avg_execution_time": 0.0,
-                    "error": "Função solve_problem não encontrada"
-                }
-                
-            solve_function = local_vars['solve_problem']
+            solve_function = self._load_agent(agent_code)
             log_step("✅ Função solve_problem carregada com sucesso")
             
         except Exception as e:
@@ -714,11 +766,13 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
                 "accuracy": 0.0,
                 "avg_execution_time": 0.0,
                 "error": f"Erro ao executar código: {str(e)}",
-                "raw_error_details": {
-                    "error_message": str(e),
-                    "problematic_code": agent_code,
-                    "error_type": type(e).__name__
-                }
+                "all_runs": [{
+                    "raw_error_details": {
+                        "error_message": str(e),
+                        "problematic_code": agent_code,
+                        "error_type": type(e).__name__
+                    }
+                }]
             }
         
         # EXECUTAR MÚLTIPLAS VEZES PARA MÉTRICAS CONFIÁVEIS
@@ -746,7 +800,7 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
                 
                 try:
                     # Executar agente no problema
-                    result = solve_function(problem)
+                    result = solve_function(public_problem(problem))
                     execution_time = time.time() - start_time
                     total_time += execution_time
                     
@@ -765,7 +819,8 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
                         
                         accuracy, details = temp_agent.test_code_accuracy(
                             result['code'], 
-                            problem.get('tests', [])
+                            problem['tests'],
+                            problem['id']
                         )
                         
                         if accuracy == 100:  # Considera correto apenas se 100% dos testes passaram
@@ -883,7 +938,7 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
             "all_runs": all_runs
         }
     
-    def create_and_evaluate_agent(self, task_explicacao: str) -> Dict[str, Any]:
+    def create_and_evaluate_agent(self, task_explicacao: str, runs: int = None) -> Dict[str, Any]:
         """
         Fluxo completo: gera agente → testa → salva no histórico.
         
@@ -898,7 +953,20 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
         # Gerar código do agente
         agent_spec = self.generate_agent_code(task_explicacao)
         
-        if "Erro" in agent_spec.get("name", ""):
+        # ADAS: se o agente dá erro, o meta-agente recebe a mensagem e corrige
+        for attempt in range(self.MAX_REPAIRS + 1):
+            error = agent_spec.get("erro") or self.find_agent_error(agent_spec["code"])
+            if error is None or attempt == self.MAX_REPAIRS:
+                break
+            print(f"🔧 Correção {attempt + 1}/{self.MAX_REPAIRS}: {error[:150]}")
+            agent_spec = self._revise(
+                [{"role": "system", "content": self.SYSTEM_PROMPT.replace("@@EXEMPLO@@", "")},
+                 {"role": "user", "content": task_explicacao}],
+                agent_spec,
+                f"O código falhou com este erro:\n{error}\nCorrija o código."
+            )
+        
+        if "erro" in agent_spec:
             return {
                 "success": False,
                 "error": "Erro na geração do agente",
@@ -912,7 +980,8 @@ CRIE UM PIPELINE REVOLUCIONÁRIO!"""
         print("🧪 Testando agente...")
         test_results = self.test_agent_pipeline(
             agent_code=agent_spec['code'],
-            agent_name=agent_spec['name']
+            agent_name=agent_spec['name'],
+            runs=runs
         )
         
         # Adicionar ao histórico usando função centralizada

@@ -8,7 +8,7 @@ from pathlib import Path
 from datetime import datetime
 
 
-def load_agents(history_file="agent_history.json"):
+def load_agents(history_file="agent_history_v2.json"):
     """Carrega dados dos agentes do arquivo JSON."""
     file_path = Path(history_file)
     

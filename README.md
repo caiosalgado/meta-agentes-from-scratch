@@ -50,6 +50,19 @@ Um problema só conta como resolvido se passar em todos os testes, inclusive no 
 
 Com tão poucos problemas, o resultado serve para ver a busca funcionando, não para dizer qual arquitetura é melhor. Os problemas também são famosos, e os modelos provavelmente já os viram no treino.
 
+## Resultado de um teste curto
+
+Em 01/01/2027, com `qwen3-coder` como meta-agente, 3 tentativas e 1 execução cada, em um M1 Ultra:
+
+| Agente | Problemas da busca | Problemas reservados | Tempo por problema |
+|---|---|---|---|
+| Tentativa 1 | 4/6 | não medido | 49 s |
+| Tentativa 2 | 6/6 | não medido | 49 s |
+| Tentativa 3 | 6/6 | 3/3 | 47 s |
+| `qwen3-coder` sozinho, sem agentes | 6/6 | 3/3 | 4 s |
+
+O ciclo funciona, mas **o teste não mostra aprendizado**. Os agentes 1 e 2 têm o mesmo código, então a diferença entre eles é só variação do modelo. E o modelo sozinho acerta tudo, umas 12 vezes mais rápido. Para a busca ter o que melhorar, os problemas precisam ser mais difíceis ou os modelos dos agentes, mais fracos.
+
 ## Sobre o histórico antigo
 
 `agent_history.json` tem as 60 tentativas de 2025. **As notas dele não são confiáveis:**
